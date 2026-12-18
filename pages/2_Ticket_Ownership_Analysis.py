@@ -1,50 +1,38 @@
-"""Standalone EAST ownership page. Add only this file under pages/.
-Secrets: SN_USERNAME/SN_PASSWORD (preferred if configured), or SN_API_KEY.
+"""Independent EAST ownership page; replace only pages/2_Ticket_Ownership_Analysis.py.
+Credentials remain in Streamlit Secrets: SN_USERNAME/SN_PASSWORD or SN_API_KEY.
 """
 import io
 import re
-from datetime import datetime
-
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="EAST Ticket Ownership", layout="wide")
+st.set_page_config(page_title="EAST Ownership Analysis", layout="wide")
 st.title("EAST Ticket Ownership & Escalation Analysis")
-st.caption("Business days exclude Saturdays and Sundays. Partial weekdays count as fractions of 24 hours. Queue ownership is not hands-on work time.")
-
+st.caption("Business days exclude Saturdays and Sundays. Fractional days use 24 hours per weekday; assignment time is not hands-on work time.")
 BASE = "https://progress1.service-now.com"
-# EXACT approved groups. The extra MuleSoft spelling is only an alias, not another group.
-APPROVED = {
-    "IT Supp: EAST - Delivery": "L1",
-    "IT Supp: EAST - Leads": "L2",
-    "IT Supp: System Access Requests": "Access",
-    "IT Supp: System Admins": "L3",
-    "IT Supp: ShareFile - CPQ": "L3",
-    "IT Supp: Quote to Invoice": "L3",
-    "IT Supp: Lead to Opp": "L3",
-    "IT Supp: Mulesoft Product Support": "L3",
-    "IT Supp: EA Shared Services": "L3",
-    "IT Supp: CS/TS": "L3",
+LEVELS = {
+    "IT Supp: EAST - Delivery": "L1", "IT Supp: EAST - Leads": "L2",
+    "IT Supp: System Access Requests": "Access", "IT Supp: System Admins": "L3",
+    "IT Supp: ShareFile - CPQ": "L3", "IT Supp: Quote to Invoice": "L3",
+    "IT Supp: Lead to Opp": "L3", "IT Supp: Mulesoft Product Support": "L3",
+    "IT Supp: EA Shared Services": "L3", "IT Supp: CS/TS": "L3",
 }
-ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+SYS_ID = re.compile(r"^[a-fA-F0-9]{32}$")
 
 def text(v):
     return str(v.get("value") or "") if isinstance(v, dict) else str(v or "")
 
-def timestamp(v):
+def when(v):
     return pd.to_datetime(text(v), errors="coerce")
 
-def normalize_name(name):
+def normalized(name):
     name = text(name).strip()
     if name.casefold() == "it supp: mulesoft product support":
         return "IT Supp: Mulesoft Product Support"
     return name
 
-def level_of(name):
-    return APPROVED.get(normalize_name(name))
-
-def fetch(table, query, fields, limit):
+def request(table, query, fields, limit):
     headers = {"Accept": "application/json"}
     auth = None
     if st.secrets.get("SN_USERNAME", "") and st.secrets.get("SN_PASSWORD", ""):
@@ -52,205 +40,244 @@ def fetch(table, query, fields, limit):
     elif st.secrets.get("SN_API_KEY", ""):
         headers["x-sn-apikey"] = st.secrets["SN_API_KEY"]
     else:
-        raise RuntimeError("Configure ServiceNow authentication in Streamlit Secrets.")
-    result = []
+        raise RuntimeError("ServiceNow credentials missing from Streamlit Secrets")
+    output = []
     for offset in range(0, limit, 200):
         size = min(200, limit - offset)
-        response = requests.get(
-            f"{BASE}/api/now/table/{table}", headers=headers, auth=auth,
-            params={"sysparm_query": query, "sysparm_fields": fields,
-                    "sysparm_display_value": "false", "sysparm_limit": size,
-                    "sysparm_offset": offset}, timeout=45)
+        response = requests.get(f"{BASE}/api/now/table/{table}", headers=headers,
+            auth=auth, params={"sysparm_query": query, "sysparm_fields": fields,
+            "sysparm_display_value": "false", "sysparm_limit": size,
+            "sysparm_offset": offset}, timeout=45)
         response.raise_for_status()
         batch = response.json().get("result", [])
-        result.extend(batch)
+        output.extend(batch)
         if len(batch) < size:
             break
-    return result
+    return output
 
-@st.cache_data(ttl=900, show_spinner=False)
-def load_tickets(status, days, limit):
-    # Only tickets currently assigned to one of the approved groups.
-    group_query = "assignment_group.nameIN" + ",".join(APPROVED)
-    if status == "Open":
-        query = "active=true^" + group_query
+@st.cache_data(ttl=1800)
+def approved_groups():
+    # Resolve exact approved group records, including MuleSoft spelling variations.
+    records = request("sys_user_group", "nameIN" + ",".join(n for n in LEVELS if "Mulesoft" not in n), "sys_id,name", 200)
+    records += request("sys_user_group", "nameLIKEmulesoft", "sys_id,name", 200)
+    groups = {}
+    for record in records:
+        name = normalized(record.get("name"))
+        if name in LEVELS:
+            groups[text(record.get("sys_id"))] = name
+    return groups
+
+@st.cache_data(ttl=900)
+def load_tickets(scope, days, limit, group_ids):
+    # sys_id filtering avoids relying on case-sensitive assignment_group.nameIN matching.
+    base_query = "assignment_groupIN" + ",".join(group_ids)
+    if scope == "Open":
+        query = "active=true^" + base_query
     else:
         cutoff = (pd.Timestamp.now() - pd.Timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        query = "active=false^sys_updated_on>=" + cutoff + "^" + group_query
-    return fetch("task", query + "^ORDERBYDESCsys_updated_on",
-                 "sys_id,number,sys_created_on,closed_at,active,assignment_group", limit)
+        query = "active=false^sys_updated_on>=" + cutoff + "^" + base_query
+    return request("task", query + "^ORDERBYDESCsys_updated_on",
+                   "sys_id,number,sys_created_on,closed_at,active,assignment_group,assigned_to", limit)
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=1800)
 def load_audit(sys_id):
-    return fetch("sys_audit", "documentkey=" + sys_id + "^fieldname=assignment_group^ORDERBYsys_created_on",
-                 "sys_created_on,oldvalue,newvalue", 2000)
+    return request("sys_audit", "documentkey=" + sys_id +
+                   "^fieldnameINassignment_group,assigned_to^ORDERBYsys_created_on",
+                   "fieldname,oldvalue,newvalue,sys_created_on", 2000)
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def resolve_group_ids(ids):
+@st.cache_data(ttl=1800)
+def resolve_ids(table, ids):
     mapping = {}
-    ids = sorted(set(x for x in ids if ID_RE.fullmatch(x)))
+    ids = sorted({x for x in ids if SYS_ID.fullmatch(x)})
     for pos in range(0, len(ids), 40):
         batch = ids[pos:pos+40]
-        for row in fetch("sys_user_group", "sys_idIN" + ",".join(batch), "sys_id,name", len(batch)):
+        for row in request(table, "sys_idIN" + ",".join(batch), "sys_id,name", len(batch)):
             if text(row.get("name")):
-                mapping[text(row.get("sys_id"))] = normalize_name(row.get("name"))
+                mapping[text(row.get("sys_id"))] = text(row.get("name"))
     return mapping
 
-def group_name(raw, names):
+def resolve(raw, mapping):
     raw = text(raw)
-    if ID_RE.fullmatch(raw):
-        return names.get(raw)  # None when not resolvable; never guess.
-    return normalize_name(raw) if raw else None
+    if not raw:
+        return "Unassigned"
+    return mapping.get(raw) if SYS_ID.fullmatch(raw) else raw
 
-def business_days(start, end):
-    if pd.isna(start) or pd.isna(end) or end <= start:
+def business_days(a, b):
+    if pd.isna(a) or pd.isna(b) or b <= a:
         return 0.0
-    day = start.normalize()
-    hours = 0.0
-    while day < end:
-        following = day + pd.Timedelta(days=1)
+    day, hours = a.normalize(), 0.0
+    while day < b:
+        nxt = day + pd.Timedelta(days=1)
         if day.weekday() < 5:
-            hours += max(0.0, (min(end, following) - max(start, day)).total_seconds()) / 3600
-        day = following
+            hours += max(0.0, (min(b, nxt) - max(a, day)).total_seconds()) / 3600
+        day = nxt
     return hours / 24
 
-SUMMARY_COLS = ["Ticket", "Opened On", "L1 Received", "L1 Days",
-                "L2 Received", "L2 Days", "L3 Received", "L3 Days",
-                "Current Team", "Current Team Days", "Status", "History Quality"]
+COLS = ["Ticket", "Opened On", "L1 Received", "L1 Days", "L2 Received", "L2 Days",
+        "L3 Received", "L3 Days", "Current Team", "Assigned To", "Current Team Days",
+        "Person Assigned On", "Person Days", "Status", "History Quality"]
+DETAIL = ["Ticket", "Received", "Transferred / End", "Assignment Group", "Level", "Assigned To", "Business Days"]
 
-def analyze(ticket, audit_rows, names, now):
-    number = text(ticket.get("number"))
-    created = timestamp(ticket.get("sys_created_on"))
+def analyze(ticket, audits, group_names, person_names, now):
+    created = when(ticket.get("sys_created_on"))
     active = text(ticket.get("active")).lower() == "true"
-    end = now if active else timestamp(ticket.get("closed_at"))
-    current = group_name(ticket.get("assignment_group"), names)
-    row = {"Ticket": number, "Opened On": created,
-           "L1 Received": pd.NaT, "L1 Days": None,
-           "L2 Received": pd.NaT, "L2 Days": None,
-           "L3 Received": pd.NaT, "L3 Days": None,
-           "Current Team": current or "Unknown group", "Current Team Days": None,
-           "Status": "Open" if active else "Closed", "History Quality": "Unverified"}
+    end = now if active else when(ticket.get("closed_at"))
+    group = resolve(ticket.get("assignment_group"), group_names)
+    person = resolve(ticket.get("assigned_to"), person_names)
+    result = dict.fromkeys(COLS)
+    result.update({"Ticket": text(ticket.get("number")), "Opened On": created,
+                   "Current Team": normalized(group) if group else "Unknown group",
+                   "Assigned To": person or "Unknown assignee",
+                   "Status": "Open" if active else "Closed", "History Quality": "Unverified"})
     if pd.isna(created) or pd.isna(end) or end < created:
-        row["History Quality"] = "Missing creation/closure timestamp"
-        return row, []
-    if len(audit_rows) >= 2000:
-        row["History Quality"] = "Audit row limit reached"
-        return row, []
-    events = []
-    for event in audit_rows:
-        at = timestamp(event.get("sys_created_on"))
-        if pd.isna(at) or at < created or at > end:
+        result["History Quality"] = "Missing creation/closure timestamp"
+        return result, []
+    if len(audits) >= 2000:
+        result["History Quality"] = "Audit limit reached"
+        return result, []
+    changes = {"assignment_group": [], "assigned_to": []}
+    for item in audits:
+        field = text(item.get("fieldname"))
+        at = when(item.get("sys_created_on"))
+        if field not in changes or pd.isna(at) or at < created or at > end:
             continue
-        old = group_name(event.get("oldvalue"), names)
-        new = group_name(event.get("newvalue"), names)
-        events.append((at, old, new))
-    events.sort(key=lambda x: x[0])
-    if not events or events[0][1] is None:
-        row["History Quality"] = "Initial assignment history missing"
-        return row, []
-    segments = []
-    group = events[0][1]
-    start = created
-    consistent = True
-    for at, old, new in events:
-        if old != group or new is None:
-            consistent = False
-        segments.append((start, at, group))
-        group, start = new, at
-    segments.append((start, end, group))
-    if group != current or current is None:
-        consistent = False
-    if not consistent:
-        row["History Quality"] = "Unresolved group / audit continuity mismatch"
-        return row, []
+        mapping = group_names if field == "assignment_group" else person_names
+        changes[field].append((at, resolve(item.get("oldvalue"), mapping),
+                                resolve(item.get("newvalue"), mapping)))
+    for entries in changes.values():
+        entries.sort(key=lambda e: e[0])
+
+    def build_events(field, current):
+        entries = changes[field]
+        if not entries or entries[0][1] is None:
+            return None
+        prior = entries[0][1]
+        events = [(created, prior)]
+        for at, old, new in entries:
+            if old != prior or new is None:
+                return None
+            events.append((at, new))
+            prior = new
+        return events if prior == current else None
+
+    groups = build_events("assignment_group", group)
+    people = build_events("assigned_to", person)
+    if groups is None:
+        result["History Quality"] = "Group audit incomplete or inconsistent"
+        return result, []
+    # A group segment may contain several analyst assignments. Split at both kinds of change.
+    boundaries = sorted(set([created, end] + [t for t, _ in groups] +
+                            ([t for t, _ in people] if people else [])))
+    gi = pi = 0
     totals = {"L1": 0.0, "L2": 0.0, "L3": 0.0}
-    displayed = []
-    for a, b, name in segments:
-        lvl = level_of(name)
-        if lvl not in ("L1", "L2", "L3", "Access"):
-            continue  # Exclude ALL non-approved groups from report and exports.
+    details = []
+    for a, b in zip(boundaries, boundaries[1:]):
+        while gi + 1 < len(groups) and groups[gi+1][0] <= a:
+            gi += 1
+        if people:
+            while pi + 1 < len(people) and people[pi+1][0] <= a:
+                pi += 1
+        name = normalized(groups[gi][1])
+        level = LEVELS.get(name)
+        if level is None:
+            continue  # No outside groups in displayed history or exports.
+        analyst = people[pi][1] if people else "History unavailable"
         days = business_days(a, b)
-        if lvl in totals:
-            totals[lvl] += days
-            row[lvl + " Received"] = a  # Latest entry if level visited repeatedly.
-        displayed.append({"Ticket": number, "Received": a, "Transferred / End": b,
-                          "Assignment Group": name, "Level": lvl,
-                          "Business Days": round(days, 2)})
-    for lvl in totals:
-        row[lvl + " Days"] = round(totals[lvl], 2)
-    # Only compute current queue age if it belongs to an approved group.
-    if level_of(current):
-        row["Current Team Days"] = round(business_days(segments[-1][0], end), 2)
-    row["History Quality"] = "Reconstructed (review completeness)"
-    return row, displayed
+        if level in totals:
+            totals[level] += days
+            # Only update received timestamp when the group itself changed.
+            if a == created or any(t == a and LEVELS.get(normalized(g)) == level for t, g in groups):
+                result[level + " Received"] = a
+        details.append({"Ticket": result["Ticket"], "Received": a,
+                        "Transferred / End": b, "Assignment Group": name,
+                        "Level": level, "Assigned To": analyst, "Business Days": round(days, 2)})
+    for level, days in totals.items():
+        result[level + " Days"] = round(days, 2)
+    result["Current Team Days"] = round(business_days(groups[-1][0], end), 2)
+    if people:
+        result["Person Assigned On"] = people[-1][0]
+        result["Person Days"] = round(business_days(people[-1][0], end), 2)
+        result["History Quality"] = "Group and person history reconstructed (review completeness)"
+    else:
+        result["History Quality"] = "Group reconstructed; person history unavailable"
+    return result, details
 
 with st.sidebar:
     scope = st.selectbox("Ticket population", ["Open", "Closed"])
     days = st.selectbox("Closed tickets updated within last", [30, 90, 180, 365], index=1)
-    limit = st.selectbox("Maximum tickets", [200, 500, 1000, 2000], index=1)
+    cap = st.selectbox("Maximum tickets", [200, 500, 1000, 2000], index=1)
     if st.button("Refresh API cache"):
         st.cache_data.clear()
         st.rerun()
-st.info("Only the 10 approved assignment groups appear in the report and transfer history. Other teams are excluded from displayed rows and L1/L2/L3 durations. The current-group filter and selected ticket limit mean this is not an all-time historical inventory.")
+st.info("Tickets are retrieved using verified ServiceNow assignment-group IDs. Only the 10 approved groups appear in reports. Open tickets are not restricted by update date, but the maximum ticket limit still applies.")
 try:
-    with st.spinner("Loading tickets and historical assignment groups..."):
-        population = load_tickets(scope, days, limit)
-        if not population:
-            st.warning("No tickets returned for this scope.")
+    with st.spinner("Resolving approved groups and loading ticket histories..."):
+        approved = approved_groups()
+        mulesoft = [(key, name) for key, name in approved.items() if name == "IT Supp: Mulesoft Product Support"]
+        if not mulesoft:
+            st.error("Mulesoft Product Support was not found in the ServiceNow group lookup. Do not rely on the ticket count until its exact group record and API permissions are verified.")
+        st.caption(f"Approved groups resolved: {len(set(approved.values()))} of 10; MuleSoft group records: {len(mulesoft)}")
+        if not approved:
             st.stop()
-        histories = {}
-        ids = set()
+        population = load_tickets(scope, days, cap, tuple(sorted(approved)))
+        if not population:
+            st.warning("No tickets returned for these groups.")
+            st.stop()
+        histories, group_ids, person_ids = {}, set(approved), set()
         for ticket in population:
-            sys_id = text(ticket.get("sys_id"))
-            histories[sys_id] = load_audit(sys_id)
-            ids.add(text(ticket.get("assignment_group")))
-            for event in histories[sys_id]:
-                ids.add(text(event.get("oldvalue")))
-                ids.add(text(event.get("newvalue")))
-        names = resolve_group_ids(tuple(sorted(ids)))
-    rows, detail, errors = [], [], []
+            key = text(ticket.get("sys_id"))
+            histories[key] = load_audit(key)
+            group_ids.add(text(ticket.get("assignment_group")))
+            person_ids.add(text(ticket.get("assigned_to")))
+            for item in histories[key]:
+                target = group_ids if text(item.get("fieldname")) == "assignment_group" else person_ids
+                target.update((text(item.get("oldvalue")), text(item.get("newvalue"))))
+        group_names = resolve_ids("sys_user_group", tuple(sorted(group_ids)))
+        group_names.update(approved)
+        person_names = resolve_ids("sys_user", tuple(sorted(person_ids)))
+    summaries, details, errors = [], [], []
     now = pd.Timestamp.now()
     for ticket in population:
         try:
-            row, segments = analyze(ticket, histories[text(ticket.get("sys_id"))], names, now)
-            rows.append(row)
-            detail.extend(segments)
+            summary, periods = analyze(ticket, histories[text(ticket.get("sys_id"))], group_names, person_names, now)
+            summaries.append(summary)
+            details.extend(periods)
         except Exception as exc:
             errors.append(f"{text(ticket.get('number'))}: {type(exc).__name__}: {exc}")
-    summary = pd.DataFrame(rows, columns=SUMMARY_COLS)
-    history = pd.DataFrame(detail, columns=["Ticket", "Received", "Transferred / End", "Assignment Group", "Level", "Business Days"])
-    if summary.empty:
-        st.error("No tickets could be analyzed. " + (errors[0] if errors else ""))
+    df = pd.DataFrame(summaries, columns=COLS)
+    detail_df = pd.DataFrame(details, columns=DETAIL)
+    if df.empty:
+        st.error("No tickets analyzed. " + (errors[0] if errors else ""))
         st.stop()
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Tickets loaded", len(population))
-    c2.metric("Histories reconstructed", int(summary["History Quality"].str.startswith("Reconstructed").sum()))
-    c3.metric("Approved group transfers", len(history))
-    if len(population) >= limit:
-        st.warning("Ticket limit reached. Increase the limit to include more tickets.")
+    a, b, c = st.columns(3)
+    a.metric("Tickets loaded", len(population))
+    b.metric("MuleSoft tickets", int((df["Current Team"] == "IT Supp: Mulesoft Product Support").sum()))
+    c.metric("Group histories reconstructed", int(df["History Quality"].str.contains("reconstructed", case=False).sum()))
+    if len(population) >= cap:
+        st.warning("Ticket limit reached. Increase the maximum for broader coverage.")
     if errors:
         st.warning(f"{len(errors)} ticket(s) failed analysis. Example: {errors[0]}")
-    query = st.text_input("Optional ticket number filter").strip().upper()
-    visible = summary[summary["Ticket"].str.contains(query, regex=False)] if query else summary
-    st.subheader("Simple ticket ownership report")
-    st.dataframe(visible, use_container_width=True, hide_index=True)
-    st.caption("Received shows the most recent entry at that level. Days total all visits to that level. Blank values mean unverified, not zero.")
-    visible_history = history[history["Ticket"].isin(visible["Ticket"])]
-    with st.expander("View approved-group transfer history"):
-        st.dataframe(visible_history, use_container_width=True, hide_index=True)
-    st.download_button("Download simple report CSV", visible.to_csv(index=False).encode("utf-8-sig"),
-                       "EAST_Ownership_Simple.csv", "text/csv")
-    st.download_button("Download approved transfers CSV", visible_history.to_csv(index=False).encode("utf-8-sig"),
-                       "EAST_Approved_Transfers.csv", "text/csv")
+    filter_text = st.text_input("Optional ticket number filter").strip().upper()
+    view = df[df["Ticket"].str.contains(filter_text, regex=False)] if filter_text else df
+    st.subheader("Ticket ownership summary")
+    st.dataframe(view, use_container_width=True, hide_index=True)
+    st.caption("Person Days measures the current assignee's latest assignment period, not active work. Missing history is not treated as zero.")
+    selected_details = detail_df[detail_df["Ticket"].isin(view["Ticket"])]
+    with st.expander("Approved group and assignee assignment periods"):
+        st.dataframe(selected_details, use_container_width=True, hide_index=True)
+    st.download_button("Download ownership summary CSV", view.to_csv(index=False).encode("utf-8-sig"),
+                       "EAST_Ownership_Summary.csv", "text/csv")
+    st.download_button("Download assignment periods CSV", selected_details.to_csv(index=False).encode("utf-8-sig"),
+                       "EAST_Assignment_Periods.csv", "text/csv")
     try:
         import openpyxl
         buffer = io.BytesIO()
         with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-            visible.to_excel(writer, index=False, sheet_name="Ownership")
-            visible_history.to_excel(writer, index=False, sheet_name="Approved Transfers")
+            view.to_excel(writer, index=False, sheet_name="Summary")
+            selected_details.to_excel(writer, index=False, sheet_name="Assignment Periods")
         st.download_button("Download Excel", buffer.getvalue(), "EAST_Ownership.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     except ImportError:
-        st.caption("Excel download requires openpyxl in requirements.txt. CSV exports work without it.")
+        st.caption("Excel requires openpyxl in requirements.txt; CSV downloads work without it.")
 except Exception as exc:
     st.error(f"ServiceNow data load failed: {type(exc).__name__}: {exc}")
